@@ -4,24 +4,28 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import io.github.kotlinwizzard.kmptoolkit.core.extensions.IO
-import io.github.kotlinwizzard.kmptoolkit.core.service.image.ImageCompressor
-import io.github.kotlinwizzard.kmptoolkit.core.service.image.compressImage
+import io.github.kotlinwizzard.kmptoolkit.core.service.image.isJpeg
 import kotlinx.browser.document
 import kotlinx.browser.window
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.await
 import kotlinx.coroutines.launch
 import org.khronos.webgl.ArrayBuffer
-import org.khronos.webgl.Uint8Array
-import org.khronos.webgl.get
+import org.khronos.webgl.Int8Array
+import org.w3c.dom.CanvasRenderingContext2D
 import org.w3c.dom.Document
+import org.w3c.dom.HTMLCanvasElement
 import org.w3c.dom.HTMLInputElement
+import org.w3c.dom.ImageBitmap
 import org.w3c.dom.ItemArrayLike
 import org.w3c.dom.asList
 import org.w3c.dom.events.Event
 import org.w3c.files.File
-import org.w3c.files.FileReader
+import org.w3c.files.Blob
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
+import kotlin.js.Promise
 
 @androidx.compose.runtime.Composable
 internal actual fun launchMediaPicker(
@@ -93,7 +97,11 @@ private fun MediaPickerSelectionType.extensions(): List<String> {
 internal suspend fun List<File>.mapFiles(): List<kotlin.Pair<ByteArray, io.github.kotlinwizzard.kmptoolkit.gallery.MediaPickerMediaType>> {
     return mapNotNull { file ->
         val mediaType = file.toMediaTypeOrNull() ?: return@mapNotNull null
-        readFileAsByteArray(file) to mediaType
+        val bytes = when (mediaType) {
+            MediaPickerMediaType.Image -> readImageAsJpeg(file)
+            MediaPickerMediaType.Video -> readFileAsByteArray(file)
+        }
+        bytes to mediaType
     }
 }
 
@@ -169,20 +177,32 @@ private suspend fun Document.selectFilesFromDisk(
     tempInput.click()
 }
 
-internal suspend fun readFileAsByteArray(file: File): ByteArray = suspendCoroutine {
-    val reader = FileReader()
-    reader.onload = { loadEvt ->
-        val content = loadEvt.target.asDynamic().result as ArrayBuffer
-        val array = Uint8Array(content)
-        val fileByteArray = ByteArray(array.length)
-        for (i in 0 until array.length) {
-            fileByteArray[i] = array[i]
-        }
-        val compressedBytes =  ImageCompressor.compressImage(
-            content = fileByteArray,
-            compressionRatio = 1F
-        )
-        it.resumeWith(Result.success(compressedBytes))
+internal suspend fun readFileAsByteArray(file: Blob): ByteArray {
+    val buffer = file.asDynamic().arrayBuffer().unsafeCast<Promise<ArrayBuffer>>().await()
+    return Int8Array(buffer).unsafeCast<ByteArray>()
+}
+
+internal suspend fun readImageAsJpeg(file: Blob): ByteArray {
+    val bytes = readFileAsByteArray(file)
+    if (bytes.isJpeg()) return bytes
+    return runCatching { convertToJpeg(file) }.getOrElse { bytes }
+}
+
+private suspend fun convertToJpeg(file: Blob, quality: Double = 0.92): ByteArray {
+    val bitmap = window.asDynamic().createImageBitmap(file).unsafeCast<Promise<ImageBitmap>>().await()
+    val canvas = document.createElement("canvas") as HTMLCanvasElement
+    canvas.width = bitmap.width
+    canvas.height = bitmap.height
+    val context = canvas.getContext("2d") as CanvasRenderingContext2D
+    context.fillStyle = "#FFFFFF"
+    context.fillRect(0.0, 0.0, bitmap.width.toDouble(), bitmap.height.toDouble())
+    context.drawImage(bitmap, 0.0, 0.0)
+    bitmap.close()
+    val blob = suspendCoroutine<Blob> { continuation ->
+        canvas.toBlob({ result ->
+            if (result != null) continuation.resume(result)
+            else continuation.resumeWithException(IllegalStateException("toBlob returned null"))
+        }, "image/jpeg", quality)
     }
-    reader.readAsArrayBuffer(file)
+    return readFileAsByteArray(blob)
 }
